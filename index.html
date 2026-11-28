@@ -44,6 +44,11 @@
   .volume input { flex: 1; }
   .playlist-head { display: flex; justify-content: space-between; align-items: center; margin: 20px 0 8px; }
   .playlist-title { font-size: 14px; font-weight: 600; opacity: .8; }
+  .sort-select {
+    font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 8px;
+    border: 1px solid rgba(127,127,127,.3); background: #fff; color: inherit;
+  }
+  @media (prefers-color-scheme: dark) { .sort-select { background: #1d1d21; } }
   .refresh { font-size: 13px; padding: 6px 12px; width: auto; height: auto; border-radius: 16px; background: rgba(127,127,127,.12); }
   .status { font-size: 13px; opacity: .6; padding: 12px 16px; }
   .playlist { list-style: none; padding: 0; margin: 0; background: #fff; border-radius: 14px; overflow: hidden; }
@@ -64,6 +69,21 @@
   }
   .dl:active { background: rgba(127,127,127,.3); }
 
+  .lyrics {
+    background: #fff; border-radius: 14px; padding: 16px; margin-top: 16px;
+    max-height: 260px; overflow-y: auto; text-align: center;
+    font-size: 16px; line-height: 1.7;
+  }
+  .lyrics:empty { display: none; }
+  .lyrics .line { opacity: .45; padding: 2px 0; transition: opacity .2s; }
+  .lyrics .line.on { opacity: 1; font-weight: 600; color: var(--accent-dark); }
+  @media (prefers-color-scheme: dark) {
+    .lyrics { background: #1d1d21; }
+    .lyrics .line.on { color: var(--accent); }
+  }
+
+  .cover { background-size: cover; background-position: center; overflow: hidden; }
+
   @media (prefers-color-scheme: dark) {
     body { background: #121214; color: #eee; }
     .playlist { background: #1d1d21; }
@@ -74,7 +94,7 @@
 </head>
 <body>
 <div class="app">
-  <div class="cover">♪</div>
+  <div class="cover" id="cover">♪</div>
   <div class="info">
     <h1 id="title">Pilih lagu</h1>
     <p class="artist" id="artist"></p>
@@ -96,11 +116,17 @@
 
   <div class="playlist-head">
     <span class="playlist-title">Daftar Lagu</span>
+    <select class="sort-select" id="sortSel" aria-label="Urutkan lagu">
+      <option value="date">Terbaru</option>
+      <option value="name">Nama (A-Z)</option>
+    </select>
     <button class="btn refresh" id="refresh">↻ Perbarui</button>
   </div>
   <div class="status" id="status">Memuat daftar lagu...</div>
   <ul class="playlist" id="playlist"></ul>
 </div>
+
+<div class="lyrics" id="lyrics"></div>
 
 <audio id="audio" preload="metadata"></audio>
 
@@ -123,6 +149,10 @@
   const curEl = document.getElementById("cur");
   const durEl = document.getElementById("dur");
   const statusEl = document.getElementById("status");
+  const sortSel = document.getElementById("sortSel");
+  const lyricsEl = document.getElementById("lyrics");
+  let lyricLines = [];   // { time, text } untuk lirik bersinkron
+  let lyricIndex = -1;
 
   let tracks = [];
   let index = -1;
@@ -153,6 +183,18 @@
           src: `${FOLDER}/${encodeURIComponent(f.name)}`,
           file: f.name,
         }));
+      // Tanggal terakhir file diubah (dari riwayat commit GitHub)
+      await Promise.all(tracks.map(async t => {
+        try {
+          const path = encodeURIComponent(`${FOLDER}/${t.file}`);
+          const r = await fetch(`https://api.github.com/repos/${OWNER}/${REPO}/commits?path=${path}&per_page=1`, { cache: "no-store" });
+          if (r.ok) {
+            const c = await r.json();
+            t.date = c[0] ? new Date(c[0].commit.committer.date).getTime() : 0;
+          }
+        } catch (e) { t.date = 0; }
+      }));
+      applySort();
       statusEl.textContent = tracks.length
         ? `${tracks.length} lagu ditemukan`
         : "Belum ada file audio di folder musik.";
@@ -162,6 +204,17 @@
       console.error(err);
     }
     index = -1;
+    renderPlaylist();
+  }
+
+  function applySort() {
+    const cur = index >= 0 ? tracks[index]?.file : null;
+    if (sortSel.value === "date") {
+      tracks.sort((a, b) => (b.date || 0) - (a.date || 0) || a.file.localeCompare(b.file, "id"));
+    } else {
+      tracks.sort((a, b) => a.file.localeCompare(b.file, "id", { numeric: true }));
+    }
+    if (cur) index = tracks.findIndex(t => t.file === cur);
     renderPlaylist();
   }
 
@@ -200,6 +253,8 @@
     curEl.textContent = "0:00";
     durEl.textContent = "0:00";
     renderPlaylist();
+    loadLyrics(t.file);
+    loadCover(t.file);
     if (autoplay) audio.play();
   }
 
@@ -212,12 +267,14 @@
   document.getElementById("next").onclick = () => tracks.length && loadTrack((index + 1) % tracks.length, true);
   document.getElementById("prev").onclick = () => tracks.length && loadTrack((index - 1 + tracks.length) % tracks.length, true);
   document.getElementById("refresh").onclick = loadTracksFromGitHub;
+  sortSel.onchange = applySort;
   volume.oninput = () => audio.volume = parseFloat(volume.value);
 
   audio.onplay = () => playBtn.textContent = "❚❚";
   audio.onpause = () => playBtn.textContent = "▶";
   audio.onended = () => document.getElementById("next").click();
   audio.ontimeupdate = () => {
+    updateLyrics();
     if (audio.duration) {
       progress.value = (audio.currentTime / audio.duration) * 100;
       curEl.textContent = fmt(audio.currentTime);
@@ -227,6 +284,95 @@
   progress.oninput = () => {
     if (audio.duration) audio.currentTime = (progress.value / 100) * audio.duration;
   };
+
+
+  // ====== LIRIK ======
+  // Mencari musik/NAMA.lrc (berwaktu) lalu musik/NAMA.txt (tanpa waktu)
+  async function loadLyrics(file) {
+    lyricLines = []; lyricIndex = -1; lyricsEl.innerHTML = "";
+    const base = `${FOLDER}/${encodeURIComponent(file.replace(AUDIO_EXT, ""))}`;
+    try {
+      const res = await fetch(base + ".lrc", { cache: "no-store" });
+      if (res.ok) { parseLrc(await res.text()); renderLyrics(); return; }
+    } catch (e) {}
+    try {
+      const res = await fetch(base + ".txt", { cache: "no-store" });
+      if (res.ok) {
+        const text = await res.text();
+        lyricsEl.innerHTML = "";
+        text.split(/\r?\n/).forEach(line => {
+          const d = document.createElement("div");
+          d.className = "line on";
+          d.style.opacity = "1";
+          d.textContent = line || "\u00a0";
+          lyricsEl.appendChild(d);
+        });
+      }
+    } catch (e) {}
+  }
+
+  function parseLrc(text) {
+    const re = /\[(\d+):(\d+(?:\.\d+)?)\](.*)/;
+    lyricLines = text.split(/\r?\n/)
+      .map(l => l.match(re))
+      .filter(m => m)
+      .map(m => ({ time: parseInt(m[1]) * 60 + parseFloat(m[2]), text: m[3].trim() }))
+      .sort((a, b) => a.time - b.time);
+  }
+
+  function renderLyrics() {
+    lyricsEl.innerHTML = "";
+    lyricLines.forEach((l, i) => {
+      const d = document.createElement("div");
+      d.className = "line";
+      d.dataset.i = i;
+      d.textContent = l.text || "\u00a0";
+      lyricsEl.appendChild(d);
+    });
+  }
+
+  function updateLyrics() {
+    if (!lyricLines.length) return;
+    const t = audio.currentTime;
+    let idx = -1;
+    for (let i = 0; i < lyricLines.length; i++) {
+      if (lyricLines[i].time <= t) idx = i; else break;
+    }
+    if (idx === lyricIndex) return;
+    lyricIndex = idx;
+    lyricsEl.querySelectorAll(".line").forEach((el, i) => {
+      el.classList.toggle("on", i === idx);
+    });
+    const active = lyricsEl.querySelector(".line.on");
+    if (active) active.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+
+
+  // ====== SAMPUL (gambar) ======
+  // Mencari musik/NAMA.jpg, .jpeg, .png, atau .webp di samping file lagu
+  let coverToken = 0;
+  function loadCover(file) {
+    const coverEl = document.getElementById("cover");
+    const token = ++coverToken;
+    const base = `${FOLDER}/${encodeURIComponent(file.replace(AUDIO_EXT, ""))}`;
+    const exts = [".jpg", ".jpeg", ".png", ".webp"];
+    coverEl.style.backgroundImage = "";
+    coverEl.textContent = "♪";
+    let i = 0;
+    const tryNext = () => {
+      if (i >= exts.length) return;
+      const src = base + exts[i++];
+      const img = new Image();
+      img.onload = () => {
+        if (token !== coverToken) return;
+        coverEl.style.backgroundImage = `url("${src}")`;
+        coverEl.textContent = "";
+      };
+      img.onerror = tryNext;
+      img.src = src;
+    };
+    tryNext();
+  }
 
   loadTracksFromGitHub();
 </script>
